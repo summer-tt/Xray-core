@@ -203,6 +203,21 @@ func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *buf
 
 var errWaitAnother = errors.New("keep alive")
 
+// responseWriter interrupts the upstream reader before Response.Write closes
+// and drains the response body after a downstream write failure.
+type responseWriter struct {
+	writer    io.Writer
+	interrupt func()
+}
+
+func (w responseWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err != nil {
+		w.interrupt()
+	}
+	return n, err
+}
+
 func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, writer io.Writer, dest net.Destination, dispatcher routing.Dispatcher) error {
 	if !s.config.AllowTransparent && request.URL.Host == "" {
 		// RFC 2068 (HTTP/1.1) requires URL to be absolute URL in HTTP proxy.
@@ -296,7 +311,9 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 			response.Header.Set("Connection", "close")
 			response.Header.Set("Proxy-Connection", "close")
 		}
-		if err := response.Write(writer); err != nil {
+		if err := response.Write(responseWriter{writer: writer, interrupt: func() {
+			common.Interrupt(link.Reader)
+		}}); err != nil {
 			return errors.New("failed to write response").Base(err).AtWarning()
 		}
 		return nil
